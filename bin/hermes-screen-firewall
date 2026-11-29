@@ -1,0 +1,48 @@
+#!/bin/zsh
+# Allow Screen Sharing (VNC, port 5900) only from this Mac itself.
+# Installs a pf anchor + a LaunchDaemon that reloads it at boot.
+#   sudo hermes-screen-firewall            # install
+#   sudo hermes-screen-firewall uninstall  # remove
+set -eu
+[[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1 }
+
+ANCHOR_NAME="com.apple/250.HermesScreenSharing"   # evaluated by the stock 'anchor "com.apple/*"' in /etc/pf.conf
+ANCHOR_FILE=/etc/pf.anchors/hermes.screensharing
+PLIST=/Library/LaunchDaemons/run.hermes.screensharing-firewall.plist
+
+if [[ ${1:-} == uninstall ]]; then
+  launchctl bootout system "$PLIST" 2>/dev/null || true
+  pfctl -a "$ANCHOR_NAME" -F all 2>/dev/null || true
+  rm -f "$PLIST" "$ANCHOR_FILE"
+  echo "removed"; exit 0
+fi
+
+cat > "$ANCHOR_FILE" <<'EOF'
+# Screen Sharing: localhost only (Hermes unlock via macvnc)
+pass in quick on lo0 proto { tcp udp } from any to any port 5900
+block drop in quick proto { tcp udp } from any to any port 5900
+EOF
+
+cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>run.hermes.screensharing-firewall</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string><string>-c</string>
+    <string>/sbin/pfctl -E; /sbin/pfctl -a '$ANCHOR_NAME' -f '$ANCHOR_FILE'</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+EOF
+chmod 644 "$ANCHOR_FILE" "$PLIST"; chown root:wheel "$ANCHOR_FILE" "$PLIST"
+
+launchctl bootout system "$PLIST" 2>/dev/null || true
+launchctl bootstrap system "$PLIST"
+sleep 1
+echo "--- active rules:"
+pfctl -a "$ANCHOR_NAME" -s rules 2>/dev/null
+pfctl -s info 2>/dev/null | head -1

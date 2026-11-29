@@ -1,0 +1,113 @@
+#!/bin/zsh
+# hermes-screen — wake the display and (if locked) unlock it via the Mac's own
+# Screen Sharing, so Hermes computer_use can see the desktop.
+#
+#   hermes-screen status   # prints: unlocked | locked | logged-out
+#   hermes-screen wake     # turn the display on
+#   hermes-screen unlock   # wake + unlock if needed; keeps the unlock session open
+#   hermes-screen done     # close the unlock session -> macOS locks again
+#
+# The password lives only in your login Keychain (item: hermes-screen-unlock).
+# It is read here and handed to macvnc via its environment, never printed.
+# macvnc (github.com/bouk/macvnc, pinned 7385d6c) is installed by install.sh via `uv tool`.
+
+emulate -L zsh
+set -u
+
+MACVNC=${MACVNC:-$(command -v macvnc || echo $HOME/.local/bin/macvnc)}
+KC_SERVICE=${HERMES_SCREEN_KC_SERVICE:-hermes-screen-unlock}
+SESSION=hermes-unlock
+IDLE=${HERMES_SCREEN_IDLE:-1200}          # relock after 20 min with no `unlock` calls
+STATE_DIR=$HOME/.hermes/cache/hermes-screen
+CAF_PID=$STATE_DIR/caffeinate.pid
+USER_NAME=$(id -un)
+
+mkdir -p $STATE_DIR
+
+is_locked() {
+  ioreg -n Root -d1 | grep -Eq '"CGSSessionScreenIsLocked" ?= ?Yes'
+}
+
+console_user() { stat -f%Su /dev/console }
+
+screen_status() {
+  if [[ $(console_user) != $USER_NAME ]]; then echo logged-out
+  elif is_locked; then echo locked
+  else echo unlocked
+  fi
+}
+
+wake() { caffeinate -u -t 2 }
+
+session_alive() { [[ -S /tmp/macvnc-$(id -u)/$SESSION.sock ]] && \
+  $MACVNC localhost --session $SESSION pause:0 >/dev/null 2>&1 }
+
+keep_display_on() {
+  [[ -f $CAF_PID ]] && kill $(<$CAF_PID) 2>/dev/null
+  caffeinate -d -t $IDLE >/dev/null 2>&1 &!
+  echo $! > $CAF_PID
+}
+
+wait_unlocked() {
+  local i
+  for i in {1..20}; do is_locked || return 0; sleep 0.5; done
+  return 1
+}
+
+cmd_unlock() {
+  wake; sleep 1
+  case $(screen_status) in
+    logged-out) echo "logged-out: nobody is logged in at the console (restart?). Needs a manual login." >&2; return 3 ;;
+    unlocked)
+      # Already open. If we own a session, touch it so the idle timer restarts.
+      session_alive && keep_display_on
+      echo unlocked; return 0 ;;
+  esac
+
+  # Locked. A stale session from earlier can't help; drop it.
+  $MACVNC localhost --session $SESSION --disconnect >/dev/null 2>&1
+
+  local pw
+  pw=$(security find-generic-password -a $USER_NAME -s $KC_SERVICE -w 2>/dev/null) || {
+    echo "no Keychain item '$KC_SERVICE' — add it with: security add-generic-password -a $USER_NAME -s $KC_SERVICE -w" >&2
+    return 4
+  }
+
+  # Re-check right before typing: never type the password into an unlocked desktop.
+  if ! is_locked; then unset pw; echo unlocked; return 0; fi
+
+  # Open a persistent session; nudge the pointer to bring up the password field, then type.
+  MACVNC_PASSWORD=$pw $MACVNC localhost -u $USER_NAME --session $SESSION --idle-timeout $IDLE \
+    move:10,10 move:20,20 pause:1 password key:return
+  local rc=$?
+  unset pw
+  if (( rc != 0 )); then
+    echo "macvnc failed (rc=$rc). Is Screen Sharing on and allowed for $USER_NAME?" >&2
+    return 5
+  fi
+
+  if wait_unlocked; then
+    keep_display_on
+    echo unlocked
+  else
+    # Don't retry: repeated wrong passwords throttle/lock the account.
+    $MACVNC localhost --session $SESSION --disconnect >/dev/null 2>&1
+    echo "still locked after typing the password — not retrying. Check the Keychain item." >&2
+    return 6
+  fi
+}
+
+cmd_done() {
+  $MACVNC localhost --session $SESSION --disconnect >/dev/null 2>&1
+  [[ -f $CAF_PID ]] && { kill $(<$CAF_PID) 2>/dev/null; rm -f $CAF_PID }
+  sleep 1
+  screen_status
+}
+
+case ${1:-status} in
+  status) screen_status ;;
+  wake)   wake; screen_status ;;
+  unlock) cmd_unlock ;;
+  done|lock) cmd_done ;;
+  *) echo "usage: hermes-screen [status|wake|unlock|done]" >&2; exit 2 ;;
+esac

@@ -1,0 +1,96 @@
+#!/bin/zsh
+# hermes-android — wake/unlock a USB-attached Android phone for agent tasks.
+#
+#   hermes-android status   # locked | unlocked (+ wakefulness)
+#   hermes-android unlock   # wake, enter PIN if locked, keep screen on while plugged in
+#   hermes-android done     # stop keeping the screen on, sleep the screen (locks with PIN)
+#
+# PIN lives in the login Keychain: service hermes-android-pin, account = device serial.
+#   security add-generic-password -a <serial> -s hermes-android-pin -T /usr/bin/security -w
+# Device: $ANDROID_SERIAL, else the first USB (non-emulator) device.
+
+emulate -L zsh
+set -u
+
+ADB=${ADB:-$(command -v adb || echo $HOME/Library/Android/sdk/platform-tools/adb)}
+KC_SERVICE=${HERMES_ANDROID_KC_SERVICE:-hermes-android-pin}
+
+SERIAL=${ANDROID_SERIAL:-$($ADB devices | awk 'NR>1 && $2=="device" && $1 !~ /^emulator-/ {print $1; exit}')}
+[[ -n $SERIAL ]] || { echo "no USB Android device in 'adb devices' (USB debugging on + authorized?)" >&2; exit 3 }
+a() { $ADB -s $SERIAL "$@" }
+
+is_locked() { a shell dumpsys trust 2>/dev/null | grep -q 'deviceLocked=1' }
+keyguard_showing() { a shell dumpsys activity activities 2>/dev/null | grep -q 'KeyguardShowing=true' }
+wakefulness() { a shell dumpsys power 2>/dev/null | sed -n 's/.*mWakefulness=\([A-Za-z]*\).*/\1/p' | head -1 }
+
+status() {
+  local s=unlocked
+  { is_locked || keyguard_showing } && s=locked
+  echo "$s ($(wakefulness)) $SERIAL"
+}
+
+wait_unlocked() {
+  local i
+  for i in {1..12}; do
+    is_locked || keyguard_showing || return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+cmd_unlock() {
+  a shell input keyevent KEYCODE_WAKEUP
+  if ! is_locked && ! keyguard_showing; then
+    a shell svc power stayon usb; echo "unlocked $SERIAL"; return 0
+  fi
+
+  local pin
+  pin=$(security find-generic-password -a $SERIAL -s $KC_SERVICE -w 2>/dev/null) || {
+    echo "no Keychain item '$KC_SERVICE' for $SERIAL — add it with:" >&2
+    echo "  security add-generic-password -a $SERIAL -s $KC_SERVICE -T /usr/bin/security -w" >&2
+    return 4
+  }
+  [[ $pin == <-> ]] || { unset pin; echo "Keychain PIN isn't all digits; refusing." >&2; return 4 }
+
+  local w h x
+  read w h <<< "$(a shell wm size | sed -n 's/.*: \([0-9]*\)x\([0-9]*\).*/\1 \2/p' | tail -1)"
+  x=$(( w / 2 ))
+
+  # One shell session so the whole sequence fits the ~7 s lock-screen budget.
+  # Commands go over stdin, so the PIN never appears in a process argument list on the Mac.
+  # Pixel (Android 16): dismiss-keyguard opens the fingerprint "alternate bouncer"; a swipe from
+  # mid-screen then opens the PIN pad. Never swipe from the bottom edge: the corner shortcuts
+  # (Wallet, etc.) catch it. The PIN is typed only if the PIN pad is confirmed on screen.
+  local ui=/data/local/tmp/hermes-ui.xml
+  local out
+  out=$(print -r -- "rm -f $ui; input keyevent KEYCODE_WAKEUP; sleep 0.5; wm dismiss-keyguard; sleep 0.8; input swipe $x $(( h * 60 / 100 )) $x $(( h * 20 / 100 )) 250; sleep 0.9; uiautomator dump $ui >/dev/null 2>&1; if grep -q keyguard_pin_view $ui; then input text $pin; input keyevent KEYCODE_ENTER; echo PIN_SENT; else echo NO_PIN_PAD; fi; rm -f $ui; exit" \
+    | a shell 2>/dev/null)
+  unset pin
+  if [[ $out != *PIN_SENT* ]]; then
+    echo "PIN pad didn't appear, so no PIN was entered. Screen state: $(a shell dumpsys window | grep -m1 mCurrentFocus)" >&2
+    return 7
+  fi
+
+  if wait_unlocked; then
+    a shell svc power stayon usb
+    echo "unlocked $SERIAL"
+  else
+    # No retry: wrong attempts trigger Android's lockout timer.
+    echo "still locked after entering the PIN — not retrying. Check the Keychain PIN for $SERIAL." >&2
+    return 6
+  fi
+}
+
+cmd_done() {
+  a shell svc power stayon false
+  a shell input keyevent KEYCODE_SLEEP
+  sleep 1
+  status
+}
+
+case ${1:-status} in
+  status) status ;;
+  unlock) cmd_unlock ;;
+  done|lock) cmd_done ;;
+  *) echo "usage: hermes-android [status|unlock|done]" >&2; exit 2 ;;
+esac
