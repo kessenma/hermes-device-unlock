@@ -25,9 +25,12 @@ Generic VNC clients such as vncdotool connect, but macOS ignores their input. ma
 
 - **It wakes the display first.** On macOS 27.x the lock screen can reject the correct password when no display is active ([Sill #298](https://github.com/Saffsanity/sill/issues/298)). Screen Sharing input still works in that state.
 - **It types only when `ioreg` says locked, and checks again just before typing.** macvnc's `password` action types into whatever has focus.
+- **It sends a throwaway Backspace and clears the field before typing.** The first key at the lock screen only focuses the password field and gets dropped. Without the extra key, one character of a correct password went missing. The field can also still hold text from an earlier try.
 - **It never retries a failed unlock.** Repeated wrong passwords throttle the account.
 - **It holds the VNC session for the task** (`--session`, `--idle-timeout`) and keeps the display awake with `caffeinate -d` while unlocked. Otherwise display sleep would lock it again.
 - **The password is never an argument or a file.** It's read from the Keychain into a variable, passed through `MACVNC_PASSWORD`, then unset.
+
+When an unlock fails, run `hermes-screen doctor` and see [troubleshooting.md](troubleshooting.md).
 
 ## Screen Sharing on localhost only
 

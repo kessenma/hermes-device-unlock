@@ -6,6 +6,7 @@
 #   hermes-screen wake     # turn the display on
 #   hermes-screen unlock   # wake + unlock if needed; keeps the unlock session open
 #   hermes-screen done     # close the unlock session -> macOS locks again
+#   hermes-screen doctor   # read-only checks when unlock fails (docs/troubleshooting.md)
 #
 # The password lives only in your login Keychain (item: hermes-screen-unlock).
 # It is read here and handed to macvnc via its environment, never printed.
@@ -76,13 +77,18 @@ cmd_unlock() {
   # Re-check right before typing: never type the password into an unlocked desktop.
   if ! is_locked; then unset pw; echo unlocked; return 0; fi
 
-  # Open a persistent session; nudge the pointer to bring up the password field, then type.
+  # Open a persistent session; nudge the pointer to bring up the password field.
+  # The first key at the lock screen only focuses the field and is dropped (that turned a
+  # correct password into a wrong one), and the field can still hold an earlier attempt.
+  # So: a throwaway Backspace, clear the field, then type.
   MACVNC_PASSWORD=$pw $MACVNC localhost -u $USER_NAME --session $SESSION --idle-timeout $IDLE \
-    move:10,10 move:20,20 pause:1 password key:return
+    move:10,10 move:20,20 pause:1 key:backspace pause:0.5 key:cmd+a key:backspace pause:0.3 \
+    password pause:0.3 key:return
   local rc=$?
   unset pw
   if (( rc != 0 )); then
-    echo "macvnc failed (rc=$rc). Is Screen Sharing on and allowed for $USER_NAME?" >&2
+    echo "macvnc failed (rc=$rc): Screen Sharing refused the connection or the login." >&2
+    echo "Run 'hermes-screen doctor'. If Remote Management is on, your account needs access there too." >&2
     return 5
   fi
 
@@ -97,6 +103,56 @@ cmd_unlock() {
   fi
 }
 
+# Read-only checks for "the Mac refused the login" and friends. Never types or unlocks.
+cmd_doctor() {
+  local bad=0 ard_file="/Library/Application Support/Apple/Remote Desktop/RemoteManagement.launchd"
+  ok()   { print -r -- "ok    $*" }
+  fail() { print -r -- "FAIL  $*"; bad=1 }
+
+  print -r -- "screen: $(screen_status)"
+
+  if [[ -x $MACVNC ]]; then ok "macvnc: $MACVNC"
+  else fail "macvnc not found. Run install.sh"; fi
+
+  if nc -z -G 2 127.0.0.1 5900 >/dev/null 2>&1; then ok "Screen Sharing is listening on localhost:5900"
+  else fail "nothing on localhost:5900. Turn on System Settings → General → Sharing → Screen Sharing"; fi
+
+  if security find-generic-password -a $USER_NAME -s $KC_SERVICE >/dev/null 2>&1; then
+    ok "Keychain item '$KC_SERVICE' exists (its value isn't checked; see docs/troubleshooting.md)"
+  else fail "no Keychain item '$KC_SERVICE'. See docs/troubleshooting.md"; fi
+
+  # With Remote Management on, it decides who may sign in to Screen Sharing. An account
+  # with no Remote Management access is refused even with the right password.
+  if [[ $(cat $ard_file 2>/dev/null) == enabled ]] && pgrep -qx ARDAgent; then
+    local all privs
+    all=$(defaults read /Library/Preferences/com.apple.RemoteManagement ARD_AllLocalUsers 2>/dev/null)
+    privs=$(dscl . -read /Users/$USER_NAME naprivs 2>/dev/null | awk '{print $2}')
+    if [[ $all == 1 || ( -n $privs && $privs != 0 ) ]]; then
+      ok "Remote Management is on and $USER_NAME has access"
+    else
+      fail "Remote Management is on but $USER_NAME has no access there, so Screen Sharing refuses the login."
+      print -r -- "      Fix: docs/troubleshooting.md → \"The Mac refused the login\""
+    fi
+  else
+    ok "Remote Management is off"
+    if dscl . -read /Groups/com.apple.access_screensharing >/dev/null 2>&1; then
+      if dseditgroup -o checkmember -m $USER_NAME com.apple.access_screensharing >/dev/null 2>&1; then
+        ok "$USER_NAME is allowed in Screen Sharing"
+      else fail "$USER_NAME isn't in Screen Sharing's allowed users (Screen Sharing ⓘ → Allow access for)"; fi
+    else ok "Screen Sharing allows all users"; fi
+  fi
+
+  # /usr/bin/log: plain `log` is a zsh builtin. Informational only: old failures stay in the log after a fix.
+  local fails
+  fails=$(/usr/bin/log show --last 1h --style compact \
+    --predicate 'process == "screensharingd" AND eventMessage CONTAINS "Authentication: FAILED"' 2>/dev/null \
+    | grep -c "User Name: $USER_NAME")
+  if (( fails > 0 )); then print -r -- "note  $fails refused Screen Sharing login(s) for $USER_NAME in the last hour"
+  else ok "no refused Screen Sharing logins in the last hour"; fi
+
+  return $bad
+}
+
 cmd_done() {
   $MACVNC localhost --session $SESSION --disconnect >/dev/null 2>&1
   [[ -f $CAF_PID ]] && { kill $(<$CAF_PID) 2>/dev/null; rm -f $CAF_PID }
@@ -109,5 +165,6 @@ case ${1:-status} in
   wake)   wake; screen_status ;;
   unlock) cmd_unlock ;;
   done|lock) cmd_done ;;
-  *) echo "usage: hermes-screen [status|wake|unlock|done]" >&2; exit 2 ;;
+  doctor) cmd_doctor ;;
+  *) echo "usage: hermes-screen [status|wake|unlock|done|doctor]" >&2; exit 2 ;;
 esac

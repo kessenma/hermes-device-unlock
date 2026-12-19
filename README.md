@@ -8,11 +8,11 @@ I built this for [Hermes Agent](https://github.com/NousResearch/hermes-agent) on
 
 | | |
 |---|---|
-| `bin/hermes-screen` | Mac: `status`, `unlock`, `done`. Unlocks through the Mac's own Screen Sharing on localhost. |
+| `bin/hermes-screen` | Mac: `status`, `unlock`, `done`, `doctor`. Unlocks through the Mac's own Screen Sharing on localhost. |
 | `bin/hermes-screen-firewall` | Keeps Screen Sharing reachable from this Mac only (pf rule + LaunchDaemon). |
 | `bin/hermes-android` | Android: `status`, `unlock`, `done`. Enters the PIN over adb and keeps the screen on only during a task. |
 | `skill/device-unlock` | A Hermes skill that tells the agent when and how to use them. |
-| `docs/` | Notes on how it works and what went wrong along the way. |
+| `docs/` | Notes on how it works, what went wrong along the way, and [troubleshooting](docs/troubleshooting.md). |
 
 ## Install
 
@@ -25,13 +25,14 @@ This links the scripts into `~/bin` and installs [macvnc](https://github.com/bou
 
 ### Mac setup
 
-1. **System Settings → General → Sharing → Screen Sharing** on. Under ⓘ, allow only your account and leave "VNC viewers may control screen with password" off.
+1. **System Settings → General → Sharing → Screen Sharing** on. Under ⓘ, allow only your account and leave "VNC viewers may control screen with password" off. If **Remote Management** is on instead, it controls who can sign in, so your account needs access there (see [troubleshooting](docs/troubleshooting.md)).
 2. Save your login password in the Keychain (it prompts, nothing is echoed):
    ```zsh
    security add-generic-password -a $(id -un) -s hermes-screen-unlock -T /usr/bin/security -w
    ```
 3. Limit Screen Sharing to localhost: `sudo hermes-screen-firewall`. To undo it, run the same command with `uninstall`.
-4. Try it: lock the screen (Ctrl+Cmd+Q), run `hermes-screen unlock` over SSH or from your agent, then `hermes-screen done`.
+4. Check the setup with `hermes-screen doctor`. It only reads settings.
+5. Try it: lock the screen (Ctrl+Cmd+Q), run `hermes-screen unlock` over SSH or from your agent, then `hermes-screen done`. If it fails, see [docs/troubleshooting.md](docs/troubleshooting.md).
 
 ### Android setup
 
