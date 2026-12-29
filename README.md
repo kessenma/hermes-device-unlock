@@ -8,7 +8,7 @@ I built this for [Hermes Agent](https://github.com/NousResearch/hermes-agent) on
 
 | | |
 |---|---|
-| `bin/hermes-screen` | Mac: `status`, `unlock`, `done`, `doctor`. Unlocks through the Mac's own Screen Sharing on localhost. |
+| `bin/hermes-screen` | Mac: `status`, `unlock`, `done`, `doctor`, plus `login` and `preboot` for getting back in after a crash. Unlocks through the Mac's own Screen Sharing on localhost. |
 | `bin/hermes-screen-firewall` | Keeps Screen Sharing reachable from this Mac only (pf rule + LaunchDaemon). |
 | `bin/hermes-android` | Android: `status`, `unlock`, `done`. Enters the PIN over adb and keeps the screen on only during a task. |
 | `skill/device-unlock` | A Hermes skill that tells the agent when and how to use them. |
@@ -56,7 +56,7 @@ To drive apps on the phone once it's unlocked, [agent-device](https://github.com
 
 ## Limits
 
-- After a restart with FileVault on, someone still has to log in. macOS 26+ can do the FileVault step over SSH from the LAN; see `docs/macos.md`.
+- After an unplanned restart with FileVault on, the Mac waits at the FileVault screen. On macOS 26+ you can unlock it over SSH and then run `hermes-screen login`, but you need a way onto your home LAN from outside (a Tailscale subnet router on another device, for example). See [docs/preboot-unlock.md](docs/preboot-unlock.md); `hermes-screen preboot` checks the setup.
 - The Android swipe was tuned on a Pixel 9a running Android 16. Other phones may need a tweak.
 - This trades some security for convenience. Use it on machines you control, in a place you trust.
 

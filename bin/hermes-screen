@@ -7,6 +7,8 @@
 #   hermes-screen unlock   # wake + unlock if needed; keeps the unlock session open
 #   hermes-screen done     # close the unlock session -> macOS locks again
 #   hermes-screen doctor   # read-only checks when unlock fails (docs/troubleshooting.md)
+#   hermes-screen login    # at the login window (after a restart): log in, so LaunchAgents start
+#   hermes-screen preboot  # read-only: can this Mac be unlocked remotely after a crash? (docs/preboot-unlock.md)
 #
 # The password lives only in your login Keychain (item: hermes-screen-unlock).
 # It is read here and handed to macvnc via its environment, never printed.
@@ -153,6 +155,126 @@ cmd_doctor() {
   return $bad
 }
 
+# After a FileVault unlock over pre-boot SSH, macOS boots to the login window with nobody logged
+# in: LaunchAgents, login items and menu-bar apps (Hermes, the Tailscale app) don't run yet.
+# Run this over SSH then. It types the password at the login window through Screen Sharing on
+# localhost, the same way `unlock` does at the lock screen.
+cmd_login() {
+  wake; sleep 1
+  case $(screen_status) in
+    unlocked) echo "already logged in"; return 0 ;;
+    locked)   echo "already logged in (screen locked; 'hermes-screen unlock' opens it)"; return 0 ;;
+  esac
+
+  local pw
+  if [[ -t 0 ]]; then
+    # Over SSH after a restart the login Keychain is still locked, so ask.
+    read -rs "pw?Password for $USER_NAME (typed at the login window): "; print >&2
+  else
+    pw=$(security find-generic-password -a $USER_NAME -s $KC_SERVICE -w 2>/dev/null) || {
+      echo "can't read the Keychain item '$KC_SERVICE' (locked until someone logs in). Run this from an interactive SSH session; it asks for the password." >&2
+      return 4
+    }
+  fi
+  [[ -n $pw ]] || { echo "no password given" >&2; return 4 }
+
+  if [[ $(screen_status) != logged-out ]]; then unset pw; screen_status; return 0; fi
+
+  # Single-user login window: the password field has focus. Same key sequence as `unlock`.
+  MACVNC_PASSWORD=$pw $MACVNC localhost -u $USER_NAME \
+    move:10,10 move:20,20 pause:1 key:backspace pause:0.5 key:cmd+a key:backspace pause:0.3 \
+    password pause:0.3 key:return
+  local rc=$?
+  unset pw
+  if (( rc != 0 )); then
+    echo "macvnc failed (rc=$rc): Screen Sharing refused the connection or the password. Run 'hermes-screen doctor'." >&2
+    return 5
+  fi
+
+  local i
+  for i in {1..60}; do
+    [[ $(console_user) == $USER_NAME ]] && { echo "logged in"; return 0 }
+    sleep 1
+  done
+  echo "still at the login window after 60 s. Don't retry blindly (wrong passwords throttle the account); run 'hermes-screen doctor'." >&2
+  return 6
+}
+
+# Read-only. Checks what a remote FileVault unlock after an unplanned restart needs
+# (Apple silicon + macOS 26+). See docs/preboot-unlock.md.
+cmd_preboot() {
+  local bad=0 quiet=0
+  [[ ${1:-} == --quiet ]] && quiet=1
+  ok()   { (( quiet )) || print -r -- "ok    $*" }
+  warn() { (( quiet )) || print -r -- "warn  $*" }
+  fail() { print -r -- "FAIL  $*"; bad=1 }
+
+  local major=${$(sw_vers -productVersion)%%.*}
+  if [[ $(uname -m) == arm64 ]] && (( major >= 26 )); then ok "Apple silicon, macOS $(sw_vers -productVersion): pre-boot SSH unlock supported"
+  else fail "pre-boot SSH unlock needs Apple silicon and macOS 26+"; fi
+
+  if fdesetup status 2>/dev/null | grep -q "On"; then ok "FileVault is on"
+  else warn "FileVault is off: the Mac boots without a password, nothing to unlock"; fi
+
+  if nc -z -G 2 127.0.0.1 22 >/dev/null 2>&1; then ok "Remote Login (SSH) is on"
+  else fail "Remote Login is off. System Settings → General → Sharing → Remote Login"; fi
+
+  if pmset -g | grep -Eq '^ *autorestart +1'; then ok "starts again by itself after a power cut (autorestart 1)"
+  else warn "after a power cut the Mac stays off: sudo pmset -a autorestart 1"; fi
+
+  local ifc ip
+  ifc=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
+  ip=$(ipconfig getifaddr $ifc 2>/dev/null)
+  local port=$(networksetup -listallhardwareports | awk -v d=$ifc '/Hardware Port/{p=$0} $2==d{print p}' | sed 's/Hardware Port: //')
+  if [[ $port == Wi-Fi ]]; then
+    local sec=$(system_profiler SPAirPortDataType 2>/dev/null | sed -n '/Current Network Information:/,/Other Local/p' | awk -F': ' '/Security:/{print $2; exit}')
+    case $sec in
+      "WPA2 Personal"|None|"") warn "on Wi-Fi ($ifc, $ip, ${sec:-unknown security}). Works at pre-boot on macOS 26.5+, but Ethernet is more reliable" ;;
+      *) fail "Wi-Fi security '$sec' may not work at pre-boot (Apple lists open and WPA2 Personal). Use Ethernet" ;;
+    esac
+    local e
+    for e in $(networksetup -listallhardwareports | awk '/Hardware Port: Ethernet$/{getline; print $2}'); do
+      ifconfig $e 2>/dev/null | grep -q "status: inactive" && warn "built-in Ethernet ($e) has no cable"
+    done
+  else ok "on $port ($ifc, $ip)"; fi
+  (( quiet )) || print -r -- "info  pre-boot address: $ip. Reserve it in the router (DHCP reservation) so it doesn't change"
+
+  local ts=${TAILSCALE:-$(command -v tailscale || echo /Applications/Tailscale.app/Contents/MacOS/Tailscale)}
+  if [[ -x $ts ]]; then
+    local out
+    out=$($ts status --json 2>/dev/null | /usr/bin/python3 -c '
+import json, sys, ipaddress
+d = json.load(sys.stdin); ip = ipaddress.ip_address(sys.argv[1])
+exp = d["Self"].get("KeyExpiry")
+print("expiry", exp or "none")
+for p in (d.get("Peer") or {}).values():
+    for r in (p.get("PrimaryRoutes") or []) + (p.get("AllowedIPs") or []):
+        try: net = ipaddress.ip_network(r, strict=False)
+        except ValueError: continue
+        if net.prefixlen and net.prefixlen < 32 and ip in net and net.prefixlen > 0:
+            print("router", p.get("HostName"), r, "online" if p.get("Online") else "offline"); break
+' $ip 2>/dev/null)
+    local exp=${${(M)${(f)out}:#expiry *}#expiry }
+    if [[ $exp == none ]]; then ok "this Mac's Tailscale key never expires"
+    elif [[ -n $exp ]]; then warn "this Mac's Tailscale key expires $exp: Tailscale admin → Machines → … → Disable key expiry"; fi
+    local routers=${(M)${(f)out}:#router *}
+    if [[ -z $routers ]]; then
+      fail "no other tailnet device routes to $ip. At the FileVault screen this Mac's own Tailscale isn't running, so from outside the home network nothing can reach it. Add a subnet router on the LAN (docs/preboot-unlock.md)"
+    elif [[ $routers == *online* ]]; then ok "LAN entry point: ${${routers#router }}"
+    else fail "LAN entry point is offline: ${${routers#router }}"; fi
+    if [[ $ts == /Applications/* ]] && ! pgrep -qx tailscaled; then
+      warn "the Tailscale app starts only after a login: after a pre-boot unlock, run 'hermes-screen login' over SSH (via the LAN entry point) to bring it and the LaunchAgents back"
+    fi
+  else
+    warn "Tailscale CLI not found: can't check for a LAN entry point"
+  fi
+
+  if nc -z -G 2 127.0.0.1 5900 >/dev/null 2>&1; then ok "Screen Sharing is on (needed by 'hermes-screen login')"
+  else fail "Screen Sharing is off, so 'hermes-screen login' can't log in after an unlock"; fi
+
+  return $bad
+}
+
 cmd_done() {
   $MACVNC localhost --session $SESSION --disconnect >/dev/null 2>&1
   [[ -f $CAF_PID ]] && { kill $(<$CAF_PID) 2>/dev/null; rm -f $CAF_PID }
@@ -166,5 +288,7 @@ case ${1:-status} in
   unlock) cmd_unlock ;;
   done|lock) cmd_done ;;
   doctor) cmd_doctor ;;
-  *) echo "usage: hermes-screen [status|wake|unlock|done|doctor]" >&2; exit 2 ;;
+  login)  cmd_login ;;
+  preboot) shift; cmd_preboot "$@" ;;
+  *) echo "usage: hermes-screen [status|wake|unlock|done|doctor|login|preboot]" >&2; exit 2 ;;
 esac
